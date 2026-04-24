@@ -1,0 +1,250 @@
+---
+format: pdf
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = FALSE, warning = FALSE, message = FALSE)
+```
+
+# Data
+
+## Source and Access
+
+The dataset consists of all official ATP Tour-level and Grand Slam match results from January 2020 through December 2024, obtained from Jeff Sackmann's publicly available tennis database. The file atp_matches.csv was combined from the five-year individual dataset, which was downloaded directly from this repository. It contains 13,174 match records across 49 variables, including tournament metadata, player identities, ATP rankings at the time of the match, and detailed in-match statistics (aces, serve percentages, etc.).
+
+## Pre-processing
+
+```{r}
+library(tidyverse)
+library(mgcv)
+library(knitr)
+library(pROC)
+```
+
+```{r}
+atp_matches <- read_csv("atp_matches.csv")
+tennis_model_data <- atp_matches %>%
+  filter(
+    surface %in% c("Hard", "Clay", "Grass"),
+    !is.na(winner_name),
+    !is.na(loser_name)
+  ) %>%
+  mutate(
+    player_A = pmin(winner_name, loser_name),
+    player_B = pmax(winner_name, loser_name),
+    win_A    = if_else(winner_name == player_A, 1L, 0L),
+    surface  = factor(surface),
+    surface  = relevel(surface, ref = "Hard")
+  ) %>%
+  select(surface, player_A, player_B, win_A)
+```
+
+```{r}
+gam_data <- atp_matches %>%
+  filter(
+    surface %in% c("Hard", "Clay", "Grass"),
+    !is.na(winner_name), !is.na(loser_name),
+    !is.na(winner_rank), !is.na(loser_rank),
+    winner_rank > 0, loser_rank > 0
+  ) %>%
+  mutate(
+    player_A         = pmin(winner_name, loser_name),
+    player_B         = pmax(winner_name, loser_name),
+    win_A            = if_else(winner_name == player_A, 1L, 0L),
+    rank_A           = if_else(winner_name == player_A, winner_rank, loser_rank),
+    rank_B           = if_else(winner_name == player_A, loser_rank, winner_rank),
+    # Positive log_rank_ratio_A → player_A is stronger (favored)
+    log_rank_ratio_A = log(rank_B / rank_A),
+    surface          = factor(surface, levels = c("Hard", "Clay", "Grass"))
+  ) %>%
+  select(surface, player_A, player_B, win_A,
+         rank_A, rank_B, log_rank_ratio_A)
+
+row_counts <- data.frame(
+  Dataset = c("Base dataset", "GAM dataset", "Rows dropped (missing rank)"),
+  Rows = c(
+    nrow(tennis_model_data), 
+    nrow(gam_data), 
+    nrow(tennis_model_data) - nrow(gam_data)
+  )
+)
+
+kable(row_counts, format.args = list(big.mark = ","), caption = "Dataset filtering step observation counts")
+```
+
+The final base dataset (used in the multilevel models by the group) contains 13,121 matches on Hard (60.1%), Clay (30.1%), and Grass (9.8%) surfaces. The GAM dataset retains 12,950 of these after dropping the 171 matches where at least one player's ranking was unavailable at match time.
+
+The key derived variable for the GAM is the log rank ratio:
+
+$$\text{log\_rank\_ratio\_A} = \log\!\left(\frac{\text{rank}_B}{\text{rank}_A}\right)$$
+
+A positive value means player A has a numerically smaller (better) ranking and is the stronger player on paper; zero indicates evenly-matched players; a negative value means player A is the underdog. The log scale compresses the large absolute differences at the bottom of the rankings while preserving the ordinal structure.
+
+## Exploratory Data Analysis
+
+```{r}
+# Summary table
+eda_summary <- tennis_model_data %>%
+  group_by(surface) %>%
+  summarise(Matches = n(), `Win Rate` = mean(win_A), .groups = "drop")
+
+kable(eda_summary, digits = 3, caption = "Dataset summary by surface. Win rate is near 50% on each surface.")
+```
+
+```{r}
+notable <- c("Casper Ruud", "Stefanos Tsitsipas", "Daniil Medvedev",
+             "Jannik Sinner", "Carlos Alcaraz", "Taylor Fritz",
+             "Alexander Zverev", "Novak Djokovic")
+
+# Compute per-player surface win rates from the long perspective
+# (combine winner and loser records)
+long_view <- bind_rows(
+  atp_matches %>%
+    filter(surface %in% c("Hard","Clay","Grass")) %>%
+    transmute(player = winner_name, surface, win = 1L),
+  atp_matches %>%
+    filter(surface %in% c("Hard","Clay","Grass")) %>%
+    transmute(player = loser_name, surface, win = 0L)
+)
+
+player_wr <- long_view %>%
+  filter(player %in% notable) %>%
+  group_by(player, surface) %>%
+  summarise(n = n(), win_rate = mean(win), .groups = "drop") %>%
+  filter(n >= 10)
+
+ggplot(player_wr, aes(x = surface, y = win_rate, fill = surface)) +
+  geom_col() +
+  facet_wrap(~player, nrow = 2) +
+  labs(title = "Surface-Specific Win Rates for Selected Players", x = "Surface", y = "Win Rate")
+```
+
+Three key observations from the EDA motivate the modeling choices in this project. First, the surface distribution is unbalanced, grass court matches are rare (\< 10%), which means grass surface effects are estimated with lower precision than clay or hard. Second, overall win rates are nearly identical across surfaces (\~50–52%). Any genuine surface effect at the population level will therefore be small and hard to detect without controlling for player quality. Third, and most importantly, player-level surface heterogeneity is large: the 18-percentage-point gap between Casper Ruud's clay and hard win rates, or Daniil Medvedev's clay underperformance, signal that surface effects are player-specific rather than uniform. This is the central empirical puzzle the project addresses.
+
+# Methods
+
+## GAM Specification
+
+My model is a Generalized Additive Model (GAM) with a penalized spline for log rank ratio and parametric surface indicators:
+
+$$\text{logit}\!\left(P(\text{win\_A}_{m})\right) = \beta_0 + f(\text{log\_rank\_ratio\_A}_{m}) + \beta_1\,\mathbf{1}[\text{Clay}_{m}] + \beta_2\,\mathbf{1}[\text{Grass}_{m}]$$
+
+where $f(\cdot)$ is an unspecified smooth function estimated via a thin-plate regression spline with $k = 20$ basis functions. The smoothing parameter $\lambda$, which controls the penalty on the roughness of $f$ (specifically $\int [f''(x)]^2\,dx$) is selected automatically by Restricted Maximum Likelihood (REML).
+
+Distributional assumption: $Y_m \mid \mathbf{x}_m \sim \text{Bernoulli}(p_m)$ with logistic link, the same distributional family used in all other models in this project.
+
+Additional assumptions:
+
+-   Surface effects are additive and homogeneous across players, the same fixed-effect assumption made in the intercept-only and multilevel models. Player-specific surface specialization is modeled separately by the random slope model.
+-   Observations are conditionally independent given the covariates. Unlike the multilevel model, this GAM does not include player random effects. The key difference is that the GAM accounts for player quality explicitly through the ranking covariate.
+
+The standard logistic regression assumes that log rank ratio enters the log-odds linearly. This may not hold, a rank gap among top-10 players could matter differently than the same gap among players ranked 100–105. The GAM lets the data determine the shape of this relationship without requiring a parametric assumption. Surface is kept parametric because a three-level factor does not benefit from smoothing.
+
+## Uncertainty Quantification
+
+Uncertainty is reported in three ways:
+
+1.  Smooth term confidence bands. `mgcv` uses an empirical Bayes posterior over the spline coefficients, giving pointwise 95% confidence intervals on $\hat{f}(\cdot)$. These bands reveal where the smooth is precisely estimated and whether a straight line is consistent with the uncertainty range.
+
+2.  Surface effect confidence intervals. Wald-type 95% CIs on the parametric surface coefficients $\hat\beta_1$ and $\hat\beta_2$ from the GAM's parametric component.
+
+3.  Cross-validated predictive uncertainty. 5-fold CV AUC with per-fold values reported, measuring out-of-sample discriminative ability and model stability.
+
+## Model Evaluation
+
+The GAM is evaluated on four criteria and compared against the intercept-only logistic regression (AIC = 18,185; log-likelihood = −9,092) where informative:
+
+-   AIC: in-sample penalized fit, directly comparable to the baseline since both are fit to match-level binary outcomes. Lower is better; the AIC penalty for the GAM accounts for the smooth's effective degrees of freedom.
+-   Deviance explained: proportion of null deviance explained by adding ranking and surface.
+-   CV AUC: 5-fold cross-validated area under the ROC curve.
+
+# Results
+
+## GAM Fit
+
+```{r}
+gam_model <- gam(win_A ~ s(log_rank_ratio_A, k = 20) + surface,
+                 data   = gam_data,
+                 family = binomial,
+                 method = "REML")
+gam_sum <- summary(gam_model)
+
+p_tab <- as.data.frame(gam_sum$p.table)
+
+coef_df <- data.frame(
+  Term     = c("Intercept", "Clay vs. Hard", "Grass vs. Hard"),
+  Estimate = p_tab[, 1],
+  SE       = p_tab[, 2],
+  p_value  = p_tab[, 4]
+)
+coef_df$CI <- sprintf("[%.3f, %.3f]", coef_df$Estimate - 1.96 * coef_df$SE, coef_df$Estimate + 1.96 * coef_df$SE)
+
+kable(coef_df, digits = 3, caption = "GAM parametric coefficients and 95% CIs. Surface effects are close to zero and not statistically significant once log rank ratio is included.")
+```
+
+The smooth term is highly significant ($\chi^2 = 1364$, $p < 2e-16$), confirming that log rank ratio is a strong predictor of match outcomes. Surface parametric coefficients are small and non-significant: Clay $\hat\beta = -0.044$ ($p = 0.291$), Grass $\hat\beta = -0.010$ ($p = 0.872$).
+
+```{r}
+pred_grid <- data.frame(
+  log_rank_ratio_A = seq(min(gam_data$log_rank_ratio_A),
+                          max(gam_data$log_rank_ratio_A),
+                          length.out = 500),
+  surface = factor("Hard", levels = c("Hard", "Clay", "Grass"))
+)
+
+gam_pred <- predict(gam_model, newdata = pred_grid, type = "link", se.fit = TRUE)
+pred_grid$fit <- gam_pred$fit
+pred_grid$lo <- gam_pred$fit - 1.96 * gam_pred$se.fit
+pred_grid$hi <- gam_pred$fit + 1.96 * gam_pred$se.fit
+```
+
+## Model Fit and Cross-Validation
+
+```{r}
+set.seed(42)
+folds <- sample(1:5, nrow(gam_data), replace = TRUE)
+
+gam_auc <- numeric(5)
+gam_acc <- numeric(5)
+base_auc <- numeric(5)
+base_acc <- numeric(5)
+
+# Fit the overall baseline model to dynamically extract AIC
+baseline_model <- glm(win_A ~ 1, data = tennis_model_data, family = binomial)
+
+for (k in 1:5) {
+  train <- gam_data[folds != k, ]
+  test  <- gam_data[folds == k, ]
+
+  # GAM Evaluation
+  m_gam <- gam(win_A ~ s(log_rank_ratio_A, k = 20) + surface,
+               data = train, family = binomial, method = "REML")
+  p_gam <- predict(m_gam, newdata = test, type = "response")
+
+  gam_auc[k] <- as.numeric(auc(test$win_A, p_gam, quiet = TRUE))
+  gam_acc[k] <- mean((p_gam > 0.5) == test$win_A)
+  
+  # Baseline Evaluation (Intercept-only)
+  m_base <- glm(win_A ~ 1, data = train, family = binomial)
+  p_base <- predict(m_base, newdata = test, type = "response")
+  
+  base_auc[k] <- as.numeric(auc(test$win_A, p_base, quiet = TRUE))
+  base_acc[k] <- mean((p_base > 0.5) == test$win_A)
+}
+
+fit_df <- data.frame(
+  Metric    = c("AIC", "CV AUC (mean)", "CV Accuracy (mean)"),
+  Baseline  = c(AIC(baseline_model), mean(base_auc), mean(base_acc)),
+  GAM_Model = c(AIC(gam_model), mean(gam_auc), mean(gam_acc))
+)
+
+kable(fit_df, digits = 3, caption = "Model fit metrics compared against the dynamic baseline.")
+```
+
+## Interpretation
+
+Log rank ratio is a strong, linear predictor of match outcomes. The AIC drops from 18,185 (intercept-only baseline, which explains no variation across matches) to 16,276 in the GAM, an improvement of nearly 1,900 AIC units driven entirely by adding the ranking covariate. This confirms that knowing which player is stronger on paper is by far the most informative variable available. A large rank advantage is roughly as "worth" on hard, clay, or grass.
+
+Surface has no detectable population-average effect once ranking is controlled for. Both surface coefficients are small, close to zero, and not statistically significant. Accounting for uncertainty: the 95% CIs for both surface effects include zero, and this is not a consequence of imprecision alone, the CIs are centered very close to the null value, not shifted away from it. This is consistent with the finding that surface coefficients remain non-significant in the multilevel model with crossed random intercepts, and confirms the result is robust to whether player quality enters via ranking or via random effects.
+
+Overall, the main source of variation in ATP match outcomes is who is playing (captured by ranking and by player random effects), not where they are playing. If surface matters in professional tennis, it matters in a player-specific way, through the heterogeneous random slopes, rather than as a single uniform shift shared by everyone on the tour.
